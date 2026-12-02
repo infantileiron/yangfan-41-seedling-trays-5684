@@ -21,6 +21,8 @@
 | 按盘补苗预测 | `GET /api/domain/transplant-reserves/{run_id}` 提供下游结构化数据，`GET /api/runs/{id}/csv` 导出明细 |
 | 按苗种备苗单 | `POST /api/runs/{id}/review` 复核签发，`GET /api/runs/{id}/handoff.csv` 导出已签发项目 |
 | 审计 | `GET /api/audit` 读取导入、计算、签发、退回记录 |
+| 补水配对试验 | `GET /api/trials` 列表，`POST /api/trials` 在同播种批、同苗种内配对并每对随机定补水盘，`GET /api/trials/{id}` 读冻结设计与最新快照 |
+| 试验随到随估 | `POST /api/trials/{id}/records` 回传实测损耗与实际补水组别（重试幂等），`POST /api/trials/{id}/records.csv` 以 CSV 批量回传（表头兼容中英文别名），`GET /api/trials/{id}/report` 读原分组损耗率差范围与缺证据盘，`GET /api/trials/{id}/pairs.csv` 导出配对证据明细 |
 
 ## 模型与输入
 
@@ -82,6 +84,135 @@ curl -fsS http://127.0.0.1:19530/api/auth/login \
 4. 07:07 查看留出 MAE 和残差缓冲。
 5. 07:15 核对高损耗盘和未覆盖苗数。
 6. 07:25 按苗种签发补苗计划。
+
+## 补水配对试验（随到随估）
+
+为验证「补水能否减少起苗损耗」，在既有损耗模型之上新增配对随机试验模块
+（`src/business/trial.py` 纯领域逻辑，`src/services/trials.py` 编排，
+`src/routes/trials.py` 接口，表 `watering_trials / trial_records / trial_evidence`
+由 `migrations/bootstrap.py` 在建表时自动创建）。
+
+**配对规则（字典序最优，结果确定可复现）**
+
+1. 用损耗模型（与 `src/business/forecast.py` 相同的 HistGradientBoosting
+   超参、`loss/plants` 目标与 `plants` 样本权重）给出每盘预计损耗率；
+   也可直接传入 `predicted_rate`，或复用已成功的 `/api/runs/{id}` 结果。
+2. 只在同一 `batch`（播种批）且同一 `crop`（苗种）的盘之间配对；
+   不同批、不同苗种绝不跨配。
+3. 先让配对数最大（每组 `floor(n/2)`，奇数组恰好落单一盘）；
+4. 再在所有最大基数配对中最小化各对「预计损耗率绝对差」之和。
+   一维率值上等价于排序后相邻配对；奇数组枚举最优落单盘。
+5. 每对用 `seed`（默认 `20261201`）驱动的 `random.Random` 独立抽签，
+   随机指定一个 `water`（补水盘）与一个 `control`（对照盘）。
+   设计（配对、组别、预计率、种子）创建即冻结；开试后只追加证据，
+   不重配、不改组。
+
+**回传与幂等**
+
+`POST /api/trials/{id}/records`（分析员）接受 `{"records":[...]}` 批量，
+也接受单条记录对象。每条记录按盘号 `tray_id`（兼容 `sample_id/盘号`
+及中文别名）归到原配对；可带 `loss`（实测损耗株数，配合盘内 `plants`
+算率）或 `loss_rate`，以及 `actual_watered` / `actual_arm`
+（`water/control` 或 `补水/对照`）记录实际补水组别——补错组照实登记。
+
+- 每条回传以 `record_key`（兼容 `record_id/事件编号`）在试验内唯一；
+  未给键时用记录实质内容的 SHA-256 指纹。整包重试或同内容重传命中
+  台账即记为 `duplicated`，不重复计入、不改变证据。
+
+  现场设备若按 CSV 回传，可 `POST /api/trials/{id}/records.csv`
+  （`Content-Type: text/csv`，UTF-8 带不带 BOM 均可）；表头使用上述
+  别名即可，例如 `回传编号,盘号,实测损耗株数,实际是否补水`，解析后
+  走同一套幂等与归并逻辑，同一份 CSV 重传同样全部计为重复。
+- 迟到实测使用新键即可按原配对补入；同一盘的新记录做部分更新。
+- 盘号不在冻结设计中返回 422，拒绝把记录挂到原配对之外。
+
+**随到随估与证据范围**
+
+`GET /api/trials/{id}/report`（或 `GET /api/trials/{id}`）每次用当前
+证据重算。符号约定：
+
+```
+delta = 原分组对照盘(不补水制度)损耗率 − 原分组补水盘(补水制度)损耗率
+delta > 0 表示补水降低起苗损耗
+```
+
+对每个配对盘，若其「原分组制度」下的实测率可用（已回实测，且没有明确
+记录与原分组相反的实际组别；无偏差上报时按原分组执行），率取实测点；
+否则该盘原制度率无证据，用物理区间 `[0,1]` 包住——包括两种情形：
+实测未回（`missing_measurement`），或实测了但补错组
+（`wrong_group`，观测只证明相反制度）。逐对给出
+`pair_delta_interval`，试验级给出：
+
+- `original_group_effect.range`：全按原分组操作时平均配对损耗率差的
+  严格证据区间 `[lo, hi]`（另附 `range_sum`）；
+- `original_group_effect.point`：所有对证据齐全时的点估计（区间退化为
+  点）；`complete_pair_point`：仅证据齐全对的现算均值；
+  `model_imputed_point`：缺证盘用模型预计率顶替的过渡读数；
+- `actual_group_effect`：按实际补水组别（补错组照实归类，未报偏差按
+  原分组推断）的 as-treated 配对点估计；
+- `evidence_gaps` / `gap_tray_ids`：逐盘列出仍缺证据的盘、所属对、
+  原分组与实际组别、缺口原因；`counts` 给出各类盘/对计数与
+  `fully_evidenced`。
+
+区间是缺失证据下的确定性界，不是置信区间；证据回齐且无补错组时区间
+收缩为点估计。
+
+**接口示例**
+
+```bash
+TOKEN=$(curl -fsS http://127.0.0.1:19530/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"analyst@demo.local","password":"Yangfan-demo-2026"}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+
+# 方式一：直接提交穴盘清单（已带模型预计率）
+curl -fsS http://127.0.0.1:19530/api/trials \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"2026-12-01 补水试验","seed":20261201,"trays":[
+    {"sample_id":"WT-001","batch":"W-01","crop":"鼠尾草","plants":64,
+     "depth":40,"moisture":60,"root":0.5,"minutes":30,"predicted_rate":0.18},
+    {"sample_id":"WT-002","batch":"W-01","crop":"鼠尾草","plants":64,
+     "depth":42,"moisture":58,"root":0.55,"minutes":32,"predicted_rate":0.19}
+  ]}'
+
+# 方式二：用已登记 CSV（候选 split=待处理，历史带 loss 行训练模型）
+curl -fsS http://127.0.0.1:19530/api/trials \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"CSV 配对试验","dataset_id":"<数据集 id>"}'
+
+# 方式三：复用成功计算单的 predicted 损耗株数（率 = predicted / plants）
+curl -fsS http://127.0.0.1:19530/api/trials \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"复用 run 配对","dataset_id":"<数据集 id>","run_id":"<run id>"}'
+
+# 随到随估：回传实测与补错组记录（重试同一批会返回 duplicated）
+curl -fsS http://127.0.0.1:19530/api/trials/<试验 id>/records \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"records":[
+    {"record_key":"M-WT-001-w1","tray_id":"WT-001","loss":6},
+    {"record_key":"R-WT-001-route","tray_id":"WT-001","actual_watered":false}
+  ]}'
+
+curl -fsS http://127.0.0.1:19530/api/trials/<试验 id>/report \
+  -H "Authorization: Bearer $TOKEN"
+curl -fsS http://127.0.0.1:19530/api/trials/<试验 id>/pairs.csv \
+  -H "Authorization: Bearer $TOKEN" -o pairs.csv
+```
+
+**离线场景演练与测试**
+
+不依赖 Docker / PostgreSQL / Redis，可用脚本完整演练「配对→随机分组→
+第一波回传→整包重试→迟到补入→补错组→区间与缺证清单」，并内置
+暴力枚举配对最优性、同种子复现、重试幂等、证据界覆盖隐藏原分组潜在
+结局等自检，产物（各波报告 JSON、配对 CSV、设计与状态、汇总）写入
+`../trial_output/`：
+
+```bash
+cd backend
+python -m scripts.watering_trial demo --out ../trial_output
+python -m scripts.watering_trial verify
+python -m pytest tests/ -q
+```
 
 ## 维护
 

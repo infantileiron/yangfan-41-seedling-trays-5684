@@ -30,3 +30,8 @@ target/
 *.o
 *.obj
 .DS_Store
+
+# 补水试验场景产物与本地测试库
+trial_output/
+_pytest.db
+.pytest_cache/
